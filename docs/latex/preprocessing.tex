@@ -3,7 +3,7 @@
 % File to be \input{} in the main document. Portuguese version: preprocessamento.tex
 % Packages used: booktabs, url (or hyperref)
 % Keep in sync with scripts/build_thesis_datasets.py.
-% Last updated: 2026-11-20 (SIH 2024)
+% Last updated: 2026-12-05 (race/skin colour x sex intersection and age-group audit)
 % =============================================================================
 
 \section{Preprocessing}
@@ -14,6 +14,19 @@ Each dataset was preprocessed by a single, reproducible script
 without modifying them and writes, alongside the final dataset, a step-by-step
 exclusion report. Exclusions are sequential: each record is counted only at the
 first step in which it is removed.
+
+In the SUS datasets (SIH and SARS), the protected-attribute design is the
+same. The race/skin colour $\times$ sex intersection (10 subgroups) defines
+the subgroups used in the fairness metrics and in the penalty term of the
+fairness-constrained network. Age in years is an input variable, for clinical
+risk adjustment. Age group (0--17, 18--59 and 60 years or older) is used only
+in an \emph{audit}: on the same predictions of each test fold, subgroup
+metrics are also computed for the race/skin colour $\times$ sex $\times$ age
+group intersection (30 subgroups), with the same rules (reference group with at
+least 30 cases and undefined rates treated as missing), without this
+intersection affecting training or the penalty. The audit shows whether a
+difference between race/skin colour groups persists within each age group or
+stems from the groups' age composition.
 
 % -----------------------------------------------------------------------------
 \subsection{Hospital Information System (SIH/SUS)}
@@ -113,7 +126,9 @@ Indigenous, following the IBGE categories \emph{Branca}, \emph{Preta},
 group (0--17, 18--59 and 60 years or older). Age in years was derived from
 \texttt{COD\_IDADE}: ages recorded in days were set to 0 years, ages in months
 were converted to completed years, ages in years were kept, and code 5
-(hundreds of years) corresponds to $100 + \texttt{IDADE}$. In the SIH, race/skin
+(hundreds of years) corresponds to $100 + \texttt{IDADE}$. As described at the
+start of this section, the audited intersection is race/skin colour $\times$
+sex, and age group is used only in the audit. In the SIH, race/skin
 colour is recorded by the health facility and is not necessarily
 self-reported by the patient, which must be taken into account when
 interpreting the fairness metrics.
@@ -216,3 +231,162 @@ month (\texttt{sih\_v2\_2024\_cobertura\_competencias.csv}) and a per-chapter
 summary (\texttt{sih\_v2\_2024\_resumo.parquet}). The dataset can be regenerated
 with \texttt{python scripts/download\_datasus\_ftp.py --inicio 2024-01 --fim 2025-06}
 followed by \texttt{python scripts/build\_thesis\_datasets.py --only sih}.
+
+% -----------------------------------------------------------------------------
+\subsection{Severe Acute Respiratory Syndrome (SARS, SIVEP-Gripe)}
+\label{subsec:pre-srag}
+
+\paragraph{Source and retrieval.}
+We used the national SARS (\textit{SRAG}) notification microdata from the
+Influenza Epidemiological Surveillance Information System (SIVEP-Gripe),
+published on the Brazilian Unified Health System Open Data Portal
+(\url{https://dadosabertos.saude.gov.br}) as one Parquet file per notification
+year: 2023 and 2024 (versions of 23/03/2026) and 2025 (version of
+16/11/2026). The files and the 2019--2025 data dictionary were downloaded on
+18/11/2026 by \texttt{scripts/download\_opendatasus.py}, which records, for
+each file, the source address, extraction date, server modification date, size
+and SHA-256 hash. Each year is processed separately and the years are pooled at
+modelling time.
+
+\paragraph{Unit of analysis and population.}
+The unit of analysis is the SARS notification. The study population comprises
+hospitalised cases (\texttt{HOSPITAL} = 1) with a known outcome, that is,
+recovery or death from SARS.
+
+\paragraph{Exclusion criteria.}
+Table~\ref{tab:srag-funnel} summarises the exclusions, applied in this order:
+duplicate notifications (none were found); cases not hospitalised or with
+unknown hospitalisation; pending or unknown outcome; death from other causes
+(\texttt{EVOLUCAO} = 3), which is not the outcome of interest; unknown
+race/skin colour; unknown sex; invalid age; and missing notifying state.
+
+Exclusion due to unknown race/skin colour is not random. Cases without race/skin colour
+died less often (5.3\% to 6.1\% depending on the year, against 7.5\% to 10.0\%
+in the final dataset) and are concentrated in a few north-eastern states: in
+2025, race/skin colour was unknown for 27.6\% of cases in Sergipe and 23.7\% in
+Bahia, against less than 1\% in Santa Catarina, Acre and Amapá. The share of
+unknown race/skin colour fell from 11.5\% of notifications in 2023 to 6.5\% in 2025.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Exclusions applied to the 2023--2025 SARS notifications (SIVEP-Gripe).}
+  \label{tab:srag-funnel}
+  \begin{tabular}{lrrrr}
+    \toprule
+    Step & 2023 & 2024 & 2025 & \% of total \\
+    \midrule
+    Notifications & 279,453 & 267,986 & 336,435 & 100.00 \\
+    Not hospitalised or unknown & $-$12,653 & $-$11,232 & $-$13,976 & 4.28 \\
+    Pending or unknown outcome & $-$17,563 & $-$17,334 & $-$18,153 & 6.00 \\
+    Death from other causes & $-$7,773 & $-$7,300 & $-$8,576 & 2.68 \\
+    Unknown race/skin colour & $-$32,159 & $-$25,850 & $-$21,976 & 9.05 \\
+    Unknown sex & $-$9 & $-$26 & $-$25 & 0.01 \\
+    Invalid age or missing state & $-$31 & 0 & $-$9 & 0.00 \\
+    \midrule
+    Hospitalisations kept & 209,265 & 206,244 & 273,720 & 77.98 \\
+    Death (\%) & 10.03 & 8.66 & 7.53 & 8.63 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Outcome.}
+The outcome is binary: \emph{death} when the case evolved to death from SARS
+(\texttt{EVOLUCAO} = 2) and \emph{recovery} when it evolved to recovery
+(\texttt{EVOLUCAO} = 1). The final dataset contains 689,229 hospitalisations,
+with 59,450 deaths (8.63\%).
+
+\paragraph{Protected attributes.}
+The protected attributes are race/skin colour (White, Black, Brown, Asian and
+Indigenous), sex (male and female) and age group (0--17, 18--59 and 60 years or
+older, the same groups as in the SIH). As in the SIH, the audited intersection
+is race/skin colour $\times$ sex, with 10 subgroups; age in years is an input
+variable and age group is used only in the audit. Age in years was taken from
+\texttt{NU\_IDADE\_N} when the unit (\texttt{TP\_IDADE}) is years; ages
+recorded in days or months correspond to age 0.
+
+Including age group in the intersection was considered, because age dominates
+the risk of death and differs widely across race/skin colour groups. Mortality
+ranges from 1.2\% at ages 0--17 to 12.7\% at 18--59 and 22.6\% at 60 or
+older. Among Indigenous patients, 85.6\% of hospitalisations are of children
+and adolescents, against 59.0\% in the whole dataset. As a result, Indigenous
+patients have the lowest crude mortality of all race/skin colour groups, yet
+within each age group their mortality is comparable to or higher than that of
+the other groups. The race/skin colour $\times$ sex intersection was kept for
+three reasons: the same design as the SIH, which allows the two datasets to be
+compared; larger subgroups (the smallest, Indigenous women, has 2,057
+hospitalisations, against 131 in the smallest subgroup with age group); and the
+fairness penalty is not forced to equalise error rates across age groups with
+very different clinical risks. The trade-off is that race/skin colour metrics
+may partly reflect age composition: with age as an input, deaths of children,
+which are rare, tend to receive a low predicted risk, which may lower the
+sensitivity for death among Indigenous patients because of age rather than race
+or skin colour. The age-group audit is used to separate these two effects.
+
+\paragraph{Other variables.}
+The input variables are the information available at notification and
+admission: age in years, notifying state, area of residence, pregnancy,
+hospital-acquired infection, influenza and COVID-19 vaccination, twelve signs
+and symptoms (fever, cough, sore throat, dyspnoea, respiratory distress, O$_2$
+saturation below 95\%, diarrhoea, vomiting, abdominal pain, fatigue, loss of
+smell and loss of taste), presence of a risk factor and twelve comorbidities
+(puerperium, heart disease, haematological disease, Down syndrome, liver
+disease, asthma, diabetes, neurological disease, chronic lung disease,
+immunodeficiency, kidney disease and obesity), days from symptom onset to
+admission and month of symptom onset. Categorical variables keep an
+\emph{Unknown} category for code 9 and empty fields. Intervals between symptom
+onset and admission outside 0 to 60 days (2.3\% of cases, including missing
+dates) are treated as missing and imputed with the training-set median.
+
+To avoid leaking information about the outcome, variables recorded after
+admission were excluded: ICU admission, ventilatory support, antiviral use
+(whose date may follow admission), laboratory and imaging results, and the
+final case classification (influenza, COVID-19, other virus, other agent or
+unspecified), which depends on the tests. The final classification is kept in
+the file for descriptive analysis only. Smoking, empty in every record, and
+schooling, empty or unknown in about 55\% of cases, were not used either.
+
+\paragraph{Risk factors and differential missingness.}
+Comorbidities are filled in only when the risk-factor field
+(\texttt{FATOR\_RISC}) is 1 (yes). When that field is empty, all comorbidities
+are empty too, and code 2 (no) never appears in it. The empty field was
+therefore read as absence of a risk factor, and every comorbidity was coded as
+\emph{No} in those cases. When a risk factor is marked, empty comorbidities or
+code 9 are kept as \emph{Unknown}. This reading agrees with the outcome:
+mortality was 15.2\% among cases with a risk factor and 3.5\% among the rest.
+
+The recording of risk factors, however, varies by race/skin colour: the field is
+empty in 78.8\% of Indigenous hospitalisations, against 46.8\% to 61.2\% in
+the other groups. Age composition does not fully explain the difference: among
+adults and older adults, a risk factor is marked for 54.4\% of Indigenous
+patients and for 69.6\% to 74.9\% of the other groups. Part of this gap may
+reflect under-recording of comorbidities among Indigenous patients, which would
+lead models to underestimate this group's risk. For each year, a report of the
+missingness of each raw variable by race/skin colour is written
+(\texttt{srag\_v2\_\{year\}\_ausencia.csv}).
+
+\paragraph{Modelling dataset.}
+The three years are pooled into a single dataset, without sampling. Sampling
+was ruled out to preserve the audit subgroups: with all 689,229
+hospitalisations, the smallest of them (Indigenous men aged 18--59, with 131
+hospitalisations and 25 deaths) still has about 45 cases in each outer test
+fold, above the minimum of 30 required for the reference group of the fairness
+metrics. A 200,000-record sample, as used for the SIH, would reduce this
+subgroup to about 13 cases per fold. In the main intersection, the smallest
+subgroup (Indigenous women) has 2,057 hospitalisations and 133 deaths.
+Subgroups are not subject to a minimum-size cut. Race/skin colour, sex and age
+group are not input variables: race/skin colour and sex define the audited
+subgroups and, in the fairness-penalised network, feed the penalty term; age
+group defines the audit subgroups. Age in years is used as a clinical
+risk-adjustment variable, since the fairness criterion (equalized odds)
+compares error rates conditional on the observed outcome. The notification
+year is stored but not used as an input.
+
+\paragraph{Output files.}
+One Parquet file is written per year
+(\texttt{data/processed/thesis/srag\_v2/srag\_v2\_\{year\}.parquet}), with
+categorical variables stored as categories; the three years take about
+5.5~MB. Each year is accompanied by the exclusion report
+(\texttt{srag\_v2\_\{year\}\_exclusoes.csv}) and the missingness report by
+race/skin colour. The dataset can be regenerated with
+\texttt{python scripts/download\_opendatasus.py --only srag} followed by
+\texttt{python scripts/build\_thesis\_datasets.py --only srag}.

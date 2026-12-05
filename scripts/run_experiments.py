@@ -314,6 +314,15 @@ def prepare_dataset(dataset_key, attr_combination):
     # Build intersectional group labels (preserved alongside data, not used as features)
     group_series_full = build_group_series(df, attr_combination)
 
+    # Auditoria (só tese): interseções extras avaliadas nas mesmas predições, sem entrar no treino
+    # nem na penalização. Ex.: raça/cor x sexo x faixa etária quando o modelo usa raça/cor x sexo.
+    audit_groups = {}
+    for combo in dataset_info.get("audit_attr_combinations", []):
+        combo = list(combo)
+        if combo == attr_combination or any(c not in df.columns for c in combo):
+            continue
+        audit_groups[" & ".join(combo)] = build_group_series(df, combo).reset_index(drop=True)
+
     # Feature columns = all columns except target and the sensitive attrs we're auditing,
     # unless the registry lists the input variables explicitly (feature_columns).
     # Sensitive attrs are kept in X. Standard models drop them, fair neural models use them for loss.
@@ -352,6 +361,7 @@ def prepare_dataset(dataset_key, attr_combination):
         "X": X,
         "y": y,
         "groups": group_series_full,
+        "audit_groups": audit_groups,
         "feature_cols": feature_cols,
         "sens_dims": sens_dims,
         "favorable_encoded": 1,
@@ -394,6 +404,28 @@ def _annotate_subgroups(sg_df, agg, prep, fold_idx, model_name, opt_metric, run_
     return sg_df
 
 
+def _audit_subgroups(prep, test_idx, y_true, y_pred, extra):
+    """Métricas por subgrupo das interseções de auditoria, nas predições do fold de teste.
+
+    Mesmas regras da interseção principal (referência com n >= REF_MIN_N, taxas indefinidas =
+    NaN na tese). Devolve None se a base não tiver interseções de auditoria.
+    """
+    frames = []
+    for attrs_str, groups in prep.get("audit_groups", {}).items():
+        sg, agg = calculate_model_fairness_metrics(
+            y_true=y_true,
+            y_pred=pd.Series(y_pred),
+            groups_series=groups.iloc[test_idx].reset_index(drop=True),
+            favorable_val=prep["favorable_encoded"],
+            min_ref_n=REF_MIN_N,
+            undefined_as_nan=UNDEFINED_AS_NAN,
+        )
+        sg = sg.assign(**extra, dataset=prep["dataset_key"], attrs=attrs_str,
+                       model_attrs=prep["attrs_str"], reference_group=agg["reference_group"])
+        frames.append(sg)
+    return pd.concat(frames, ignore_index=True) if frames else None
+
+
 # ---------------------------------------------------------------------------
 # One outer fold: standard models (nested CV)
 # ---------------------------------------------------------------------------
@@ -402,8 +434,9 @@ def run_standard_fold(prep, model_name, opt_metric, fold_idx, run_ts,
                       dry_run=False, n_jobs=1, seed=DEFAULT_SEED):
     """
     Tunes (inner CV) and evaluates ONE model/opt_metric on ONE outer fold.
-    Returns (metrics_dict, subgroup_df). On failure, metrics are NaN with
-    best_params == "FAILED" and subgroup_df is None.
+    Returns (metrics_dict, subgroup_df, audit_df). On failure, metrics are NaN with
+    best_params == "FAILED" and subgroup_df/audit_df are None. audit_df is None when the
+    dataset has no audit intersections.
     """
     model_cfg = MODELS[model_name]
     X, y = prep["X"], prep["y"]
@@ -482,7 +515,7 @@ def run_standard_fold(prep, model_name, opt_metric, fold_idx, run_ts,
             "fold": fold_idx,
             "accuracy": np.nan, "recall": np.nan, "precision": np.nan,
             "roc_auc": np.nan, "pr_auc": np.nan, "best_params": "FAILED",
-        }, None
+        }, None, None
 
     y_test_reset = y_test.reset_index(drop=True)
 
@@ -506,12 +539,14 @@ def run_standard_fold(prep, model_name, opt_metric, fold_idx, run_ts,
         undefined_as_nan=UNDEFINED_AS_NAN,
     )
     sg_df = _annotate_subgroups(sg_df, agg, prep, fold_idx, model_name, opt_metric, run_ts)
+    audit_df = _audit_subgroups(prep, test_idx, y_test_reset, y_pred, dict(
+        fold=fold_idx, model=model_name, opt_metric=opt_metric, run_timestamp=run_ts))
 
     del search, best_model, pipe, preprocessor, X_train, X_test, y_train, y_test
     gc.collect()
 
     print(".", end="", flush=True)
-    return metrics, sg_df
+    return metrics, sg_df, audit_df
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +556,7 @@ def run_standard_fold(prep, model_name, opt_metric, fold_idx, run_ts,
 def run_lambda_fold(prep, lam, fold_idx, run_ts, dry_run=False, seed=DEFAULT_SEED):
     """
     Trains and evaluates FairMLPClassifier with penalty `lam` on ONE fold.
-    Returns (metrics_dict, subgroup_df), or (None, None) on failure.
+    Returns (metrics_dict, subgroup_df, audit_df), or (None, None, None) on failure.
     """
     X, y = prep["X"], prep["y"]
     feature_cols = prep["feature_cols"]
@@ -566,7 +601,7 @@ def run_lambda_fold(prep, lam, fold_idx, run_ts, dry_run=False, seed=DEFAULT_SEE
         print(f" [Fold {fold_idx} Failed: {str(e)[:50]}]", end="", flush=True)
         del preprocessor, pipe
         gc.collect()
-        return None, None
+        return None, None, None
 
     y_test_reset = y_test.reset_index(drop=True)
     metrics = _global_metrics(y_test_reset, y_pred, y_proba, list(clf.classes_), favorable_encoded)
@@ -588,12 +623,15 @@ def run_lambda_fold(prep, lam, fold_idx, run_ts, dry_run=False, seed=DEFAULT_SEE
     sg_df["attrs"] = prep["attrs_str"]
     sg_df["reference_group"] = agg["reference_group"]
     sg_df["run_timestamp"] = run_ts
+    audit_df = _audit_subgroups(prep, test_idx, y_test_reset, y_pred, dict(
+        fold=fold_idx, model=LAMBDA_MODEL_NAME, opt_metric=f"lambda_{lam}", lambda_fairness=lam,
+        run_timestamp=run_ts))
 
     del pipe, clf, preprocessor, X_train, X_test, y_train, y_test
     gc.collect()
 
     print(".", end="", flush=True)
-    return metrics, sg_df
+    return metrics, sg_df, audit_df
 
 
 # ---------------------------------------------------------------------------
@@ -630,7 +668,8 @@ def run_dataset_experiment(dataset_key, attr_combination, dry_run=False, n_jobs=
                 if dry_run and fold_idx >= 1:
                     break  # Only 1 outer fold in dry-run mode
 
-                metrics, sg_df = run_standard_fold(
+                # Modo sequencial (qualificação): a auditoria não é gravada.
+                metrics, sg_df, _ = run_standard_fold(
                     prep, model_name, opt_metric, fold_idx, run_ts,
                     dry_run=dry_run, n_jobs=n_jobs, seed=seed,
                 )
@@ -683,7 +722,7 @@ def run_lambda_sweep(dataset_key, attr_combination, dry_run=False, seed=DEFAULT_
             if dry_run and fold_idx >= 1:
                 break
 
-            metrics, sg_df = run_lambda_fold(prep, lam, fold_idx, run_ts, dry_run=dry_run, seed=seed)
+            metrics, sg_df, _ = run_lambda_fold(prep, lam, fold_idx, run_ts, dry_run=dry_run, seed=seed)
             if metrics is None:
                 continue
             fold_metrics.append(metrics)
@@ -795,13 +834,13 @@ def run_units(units, args):
               end="", flush=True)
 
         if unit["kind"] == "standard":
-            metrics, sg_df = run_standard_fold(
+            metrics, sg_df, audit_df = run_standard_fold(
                 prep, unit["model"], unit["config"], unit["fold"], run_ts,
                 dry_run=args.dry_run, n_jobs=args.n_jobs, seed=unit["seed"],
             )
             failed = metrics["best_params"] == "FAILED"
         else:
-            metrics, sg_df = run_lambda_fold(
+            metrics, sg_df, audit_df = run_lambda_fold(
                 prep, unit["lam"], unit["fold"], run_ts, dry_run=args.dry_run, seed=unit["seed"],
             )
             failed = metrics is None
@@ -836,7 +875,9 @@ def run_units(units, args):
             sg_df["seed"] = unit["seed"]
             sg_df["out_prefix"] = unit["out_prefix"]
             sg_df["kind"] = unit["kind"]
-        write_shard(args.shard_dir, _stem(unit), metrics_row, sg_df)
+        if audit_df is not None:
+            audit_df = audit_df.assign(seed=unit["seed"], out_prefix=unit["out_prefix"], kind=unit["kind"])
+        write_shard(args.shard_dir, _stem(unit), metrics_row, sg_df, audit_df=audit_df)
 
     print(f"\n[DONE] Shards saved to {args.shard_dir}")
     print("       Merge them with: python scripts/collect_results.py "

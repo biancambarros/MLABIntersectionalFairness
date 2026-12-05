@@ -50,6 +50,8 @@ def main():
     print(f"\n[DONE] {summary['shards']} shards -> {args.out_dir}")
     print(f"       Rows in agg results      : {summary['agg_rows']}")
     print(f"       Rows in subgroup results : {summary['subgroup_rows']}")
+    if summary.get("audit_rows"):
+        print(f"       Rows in audit subgroups  : {summary['audit_rows']}")
     if summary["incomplete"]:
         print(f"\n[WARNING] {len(summary['incomplete'])} configuração(ões) incompleta(s):")
         for line in summary["incomplete"][:50]:

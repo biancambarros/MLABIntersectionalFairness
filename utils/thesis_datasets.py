@@ -15,6 +15,9 @@ Campos de cada base
   favorable_val         valor do desfecho favorável (vira a classe positiva)
   protected_attributes  os dois primeiros formam o par interseccional auditado
                         e NÃO entram como variáveis de entrada dos modelos
+  audit_attr_combinations  (opcional) interseções extras avaliadas nas mesmas predições,
+                        sem entrar no treino nem na penalização da FairMLP; gravadas em
+                        <stem>.audit.parquet (ex.: [["raca_cor", "sexo", "faixa_etaria"]])
   feature_columns       (opcional) lista explícita das variáveis de entrada;
                         se ausente, entram todas as demais colunas
   test_file             (opcional) conjunto de teste oficial, ainda não usado
@@ -85,7 +88,9 @@ _SINASC_BASE = {
 
 # --- SIH: um experimento por capítulo da CID-10 (os que a geração da base marcou como incluídos) ---
 # Variáveis conhecidas na admissão. A idade em anos entra como ajuste de risco clínico; a faixa
-# etária é o 3º atributo protegido (só auditoria) e capitulo_cid é constante dentro do capítulo.
+# etária é o 3º atributo protegido, usado só na auditoria raça/cor x sexo x faixa etária
+# (AUDIT_RACA_SEXO_FAIXA), e capitulo_cid é constante dentro do capítulo.
+AUDIT_RACA_SEXO_FAIXA = [["raca_cor", "sexo", "faixa_etaria"]]
 SIH_FEATURES = [
     "uf", "idade_anos", "cid_categoria", "carater_internacao", "complexidade",
     "especialidade_leito", "fora_municipio_residencia", "mes_internacao",
@@ -123,12 +128,65 @@ def _sih_registry(year=SIH_YEAR):
             "target": "desfecho",
             "favorable_val": "Alta",
             "protected_attributes": ["raca_cor", "sexo", "faixa_etaria"],
+            "audit_attr_combinations": AUDIT_RACA_SEXO_FAIXA,
             "proxy_attributes": [],
             "feature_columns": SIH_FEATURES,
             "n_total": int(row["mantidos"]),
             "domain": f"Internações hospitalares (Brasil, {year}) — {row['capitulo_cid']}",
         }
     return entries
+
+
+# --- SRAG (SIVEP-Gripe): hospitalizações por SRAG, desfecho Cura x Óbito ---------------------
+# Variáveis conhecidas na admissão (scripts/build_thesis_datasets.py --only srag). Mesmo desenho
+# do SIH: interseção raça/cor x sexo no treino e na penalização; idade em anos como entrada (ajuste
+# de risco clínico); faixa etária só na auditoria raça/cor x sexo x faixa etária. Raça/cor, sexo e
+# faixa etária ficam fora das entradas; também classificacao_final (conhecida depois da admissão)
+# e ano. UTI, ventilação e exames nem chegam ao arquivo processado.
+SRAG_FEATURES = [
+    "uf", "idade_anos", "zona", "gestante", "infeccao_hospitalar", "vacina_gripe", "vacina_covid",
+    "febre", "tosse", "dor_garganta", "dispneia", "desconforto_respiratorio", "saturacao_baixa",
+    "diarreia", "vomito", "dor_abdominal", "fadiga", "perda_olfato", "perda_paladar",
+    "fator_risco", "puerpera", "cardiopatia", "doenca_hematologica", "sindrome_down",
+    "doenca_hepatica", "asma", "diabetes", "doenca_neurologica", "pneumopatia", "imunodepressao",
+    "doenca_renal", "obesidade", "dias_sintomas_internacao", "mes_inicio_sintomas",
+]
+SRAG_YEARS = [2023, 2024, 2025]
+# Sem amostragem: com os três anos completos (689 mil), o menor subgrupo da auditoria raça x sexo
+# x faixa (indígenas, homens adultos: 131) ainda tem ~45 casos por dobra externa de teste, acima do
+# mínimo de 30 do grupo de referência; uma amostra de 200 mil (como no SIH) o reduziria a ~13.
+SRAG_MAX_ROWS = None
+
+_SRAG_BASE = {
+    "target": "desfecho",
+    "favorable_val": "Cura",
+    "protected_attributes": ["raca_cor", "sexo", "faixa_etaria"],
+    "audit_attr_combinations": AUDIT_RACA_SEXO_FAIXA,
+    "proxy_attributes": [],
+    "feature_columns": SRAG_FEATURES,
+}
+
+
+def _srag_loader(years=SRAG_YEARS, max_rows=SRAG_MAX_ROWS):
+    base = _yearly_parquet("thesis/srag_v2/srag_v2_{ano}.parquet", years=years)
+
+    def load():
+        df = base()
+        if max_rows and len(df) > max_rows:
+            df = (df.groupby(["desfecho", "raca_cor", "sexo", "faixa_etaria"], observed=True, group_keys=False)
+                    .sample(frac=max_rows / len(df), random_state=SIH_SAMPLE_SEED)
+                    .reset_index(drop=True))
+        return df
+    return load
+
+
+def _srag_registry():
+    if not os.path.exists(os.path.join(PROCESSED_DIR, "thesis", "srag_v2", f"srag_v2_{SRAG_YEARS[0]}.parquet")):
+        return {}
+    return {
+        "srag_v2": dict(_SRAG_BASE, loader=_srag_loader(),
+                        domain=f"Hospitalizações por SRAG (Brasil, {SRAG_YEARS[0]}-{SRAG_YEARS[-1]})"),
+    }
 
 
 THESIS_DATASETS = {
@@ -176,4 +234,5 @@ THESIS_DATASETS = {
         "domain": "Cobertura pública de saúde (EUA, ACS 2018, Califórnia)",
     },
     **_sih_registry(),
+    **_srag_registry(),
 }

@@ -12,6 +12,9 @@ de data/processed/ usados na qualificação:
   sih_v2/{ano}/sih_v2_{ano}_cap{NN}.parquet  SIH: internações do ano, um arquivo por capítulo da CID-10
   sih_v2/{ano}/sih_v2_{ano}_resumo.parquet   SIH: AIHs, mantidas e % de óbito por capítulo (lido pelo painel)
   sih_v2/{ano}/sih_v2_{ano}_exclusoes.csv    SIH: funil de exclusões, total e por capítulo
+  srag_v2/srag_v2_{ano}.parquet              SRAG (SIVEP-Gripe): hospitalizações notificadas no ano
+  srag_v2/srag_v2_{ano}_exclusoes.csv        SRAG: funil de exclusões
+  srag_v2/srag_v2_{ano}_ausencia.csv         SRAG: ausência (vazio ou 9) de cada variável bruta, por raça/cor
   intersectional_bias_train.parquet  OpenML 44202 (10.000 instâncias)
   intersectional_bias_test.parquet   OpenML 44203 (1.000 instâncias)
 
@@ -24,6 +27,8 @@ Uso
                                                             # FTP do DATASUS; requer pyreaddbc e dbfread
   python scripts/download_datasus_ftp.py --inicio 2024-01 --fim 2025-06
   python scripts/build_thesis_datasets.py --only sih        # internações de 2024; requer pyreaddbc
+  python scripts/download_opendatasus.py --only srag        # baixa os parquets nacionais da SRAG
+  python scripts/build_thesis_datasets.py --only srag       # 2023-2025
 
 Cada base é conferida contra a versão da qualificação: aplicadas as mesmas regras,
 as colunas em comum devem coincidir.
@@ -673,9 +678,175 @@ def build_sih(year=2024, last_comp='2025-06'):
     print(f"[SIH] arquivos em {out_dir} ({sizes / 1e6:.1f} MB)")
 
 
+# ---------------------------------------------------------------------------
+# SRAG — hospitalizações por síndrome respiratória aguda grave (SIVEP-Gripe)
+# ---------------------------------------------------------------------------
+# Fonte: Portal de Dados Abertos do SUS (scripts/download_opendatasus.py --only srag), um parquet
+# por ano de notificação. Códigos conforme o dicionário 2019-2025
+# (data/raw/opendatasus/srag/dicionario_srag_2019_2025.pdf).
+
+SRAG_SEXO = {'M': 'Masculino', 'F': 'Feminino'}  # I = ignorado
+SRAG_RACA = {'1': 'Branca', '2': 'Preta', '3': 'Amarela', '4': 'Parda', '5': 'Indígena'}  # 9 = ignorado
+SRAG_SNI = {'1': 'Sim', '2': 'Não'}  # 9 ou vazio = Ignorado
+SRAG_ZONA = {'1': 'Urbana', '2': 'Rural', '3': 'Periurbana'}
+# Mesmas faixas do SIH, para comparar as duas bases.
+SRAG_FAIXA = SIH_FAIXA
+# Sinais e sintomas na notificação.
+SRAG_SINTOMAS = {
+    'FEBRE': 'febre', 'TOSSE': 'tosse', 'GARGANTA': 'dor_garganta', 'DISPNEIA': 'dispneia',
+    'DESC_RESP': 'desconforto_respiratorio', 'SATURACAO': 'saturacao_baixa', 'DIARREIA': 'diarreia',
+    'VOMITO': 'vomito', 'DOR_ABD': 'dor_abdominal', 'FADIGA': 'fadiga',
+    'PERD_OLFT': 'perda_olfato', 'PERD_PALA': 'perda_paladar',
+}
+# Fatores de risco. Só são preenchidos quando FATOR_RISC = 1 (Sim); com FATOR_RISC vazio, todos
+# ficam vazios e o código 2 (Não) nunca aparece em FATOR_RISC. Lemos o vazio como "Não".
+SRAG_COMORB = {
+    'PUERPERA': 'puerpera', 'CARDIOPATI': 'cardiopatia', 'HEMATOLOGI': 'doenca_hematologica',
+    'SIND_DOWN': 'sindrome_down', 'HEPATICA': 'doenca_hepatica', 'ASMA': 'asma', 'DIABETES': 'diabetes',
+    'NEUROLOGIC': 'doenca_neurologica', 'PNEUMOPATI': 'pneumopatia', 'IMUNODEPRE': 'imunodepressao',
+    'RENAL': 'doenca_renal', 'OBESIDADE': 'obesidade',
+}
+SRAG_CLASSI = {'1': 'Influenza', '2': 'Outro vírus respiratório', '3': 'Outro agente etiológico',
+               '4': 'Não especificada', '5': 'Covid-19'}
+SRAG_RAW_COLS = (['NU_NOTIFIC', 'SG_UF_NOT', 'CS_SEXO', 'CS_RACA', 'TP_IDADE', 'NU_IDADE_N', 'CS_GESTANT',
+                  'CS_ZONA', 'HOSPITAL', 'EVOLUCAO', 'CLASSI_FIN', 'NOSOCOMIAL', 'VACINA', 'VACINA_COV',
+                  'FATOR_RISC', 'DT_SIN_PRI', 'DT_INTERNA']
+                 + list(SRAG_SINTOMAS) + list(SRAG_COMORB))
+# Variáveis brutas cuja ausência (vazio ou 9) é relatada por raça/cor.
+SRAG_AUSENCIA_VARS = (['CS_SEXO', 'NU_IDADE_N', 'CS_ZONA', 'CS_GESTANT', 'NOSOCOMIAL', 'VACINA', 'VACINA_COV',
+                       'FATOR_RISC', 'DT_INTERNA'] + list(SRAG_SINTOMAS) + list(SRAG_COMORB))
+SRAG_SNI_CATS = ['Sim', 'Não', 'Ignorado']
+
+
+def _srag_sni(s):
+    """1/2 -> Sim/Não; 9, vazio ou outro código -> Ignorado."""
+    return pd.Categorical(s.map(SRAG_SNI).fillna('Ignorado'), categories=SRAG_SNI_CATS)
+
+
+def build_srag(years=(2023, 2024, 2025)):
+    """Gera, por ano de notificação, em data/processed/thesis/srag_v2/:
+    srag_v2_{ano}.parquet, srag_v2_{ano}_exclusoes.csv e srag_v2_{ano}_ausencia.csv.
+
+    População: notificações hospitalizadas com evolução Cura ou Óbito (por SRAG).
+    Desfecho: Óbito x Cura. Óbito por outras causas, evolução pendente ou ignorada saem da base.
+    Entram só variáveis conhecidas na admissão; UTI, ventilação, exames e classificação final
+    (conhecidos depois) ficam de fora — a classificação final é gravada só para análise descritiva.
+    """
+    out_dir = os.path.join(OUT_DIR, "srag_v2")
+    os.makedirs(out_dir, exist_ok=True)
+    src = os.path.join(OPENDATASUS_DIR, "srag")
+
+    for year in years:
+        files = sorted(glob.glob(os.path.join(src, f"INFLUD{year % 100:02d}-*.parquet")))
+        if not files:
+            raise FileNotFoundError(f"[SRAG] {year}: nenhum INFLUD{year % 100:02d}-*.parquet em {src}. "
+                                    "Rode scripts/download_opendatasus.py --only srag")
+        if len(files) > 1:
+            print(f"[SRAG] {year}: {len(files)} arquivos; usando o mais recente ({os.path.basename(files[-1])})")
+        raw = pd.read_parquet(files[-1], columns=SRAG_RAW_COLS)
+        for c in raw.columns:
+            if not c.startswith('DT_'):
+                raw[c] = _clean(raw[c])
+        print(f"\n[SRAG] ===== {year}: {len(raw):,} notificações ({os.path.basename(files[-1])})", flush=True)
+
+        # ---- Funil de exclusões (sequencial) ----
+        total = len(raw)
+        excl = [{'motivo': 'notificacoes', 'registros': total, 'pct_do_total': 100.0}]
+
+        def step(motivo, mask):
+            nonlocal raw
+            n = int(mask.sum())
+            excl.append({'motivo': motivo, 'registros': n, 'pct_do_total': round(100 * n / total, 3)})
+            raw = raw[~mask].reset_index(drop=True)
+
+        step('notificacao_repetida', raw['NU_NOTIFIC'].notna().to_numpy() & raw.duplicated('NU_NOTIFIC').to_numpy())
+        step('nao_hospitalizado_ou_ignorado', (raw['HOSPITAL'] != '1').fillna(True).to_numpy())
+        step('evolucao_pendente_ou_ignorada', (~raw['EVOLUCAO'].isin(['1', '2', '3'])).to_numpy())
+        step('obito_por_outras_causas', (raw['EVOLUCAO'] == '3').fillna(False).to_numpy())
+
+        # Ausência por raça/cor, medida aqui: população do estudo antes de excluir raça/sexo ignorados.
+        raca_aus = raw['CS_RACA'].map(SRAG_RACA).fillna('Ignorado')
+        aus = []
+        for var in SRAG_AUSENCIA_VARS:
+            miss = raw[var].isna() | raw[var].astype(str).eq('9') if not var.startswith('DT_') \
+                else raw[var].isna()
+            for label, grp in miss.groupby(raca_aus):
+                aus.append({'variavel': var, 'raca_cor': label, 'registros': len(grp),
+                            'ausentes': int(grp.sum()), 'pct_ausente': round(100 * grp.mean(), 2)})
+            aus.append({'variavel': var, 'raca_cor': 'TODAS', 'registros': len(miss),
+                        'ausentes': int(miss.sum()), 'pct_ausente': round(100 * miss.mean(), 2)})
+
+        step('sem_raca_cor', (~raw['CS_RACA'].isin(list(SRAG_RACA))).to_numpy())
+        step('sexo_ignorado', (~raw['CS_SEXO'].isin(list(SRAG_SEXO))).to_numpy())
+        # Idade: TP_IDADE 3 = anos; 1 (dias) e 2 (meses) = menos de 1 ano.
+        idade = pd.to_numeric(raw['NU_IDADE_N'], errors='coerce')
+        idade = pd.Series(np.where(raw['TP_IDADE'] == '3', idade,
+                                   np.where(raw['TP_IDADE'].isin(['1', '2']), 0, np.nan)), index=raw.index)
+        step('idade_invalida', (idade.isna() | (idade < 0) | (idade > 120)).to_numpy())
+        step('uf_de_notificacao_ausente', (~raw['SG_UF_NOT'].isin(UFS)).to_numpy())
+        idade = pd.to_numeric(raw['NU_IDADE_N'], errors='coerce').where(raw['TP_IDADE'] == '3', 0)
+        n_kept = len(raw)
+        excl.append({'motivo': 'mantidos', 'registros': n_kept, 'pct_do_total': round(100 * n_kept / total, 3)})
+        excl = pd.DataFrame(excl)
+
+        # ---- Base do ano ----
+        d = pd.DataFrame({
+            'uf': pd.Categorical(raw['SG_UF_NOT'], categories=UFS),
+            'sexo': pd.Categorical(raw['CS_SEXO'].map(SRAG_SEXO), categories=['Feminino', 'Masculino']),
+            'raca_cor': pd.Categorical(raw['CS_RACA'].map(SRAG_RACA),
+                                       categories=['Branca', 'Preta', 'Parda', 'Amarela', 'Indígena']),
+            'faixa_etaria': pd.Categorical(
+                pd.cut(idade.astype(float), bins=[-1, 17, 59, 200], labels=SRAG_FAIXA).astype(object),
+                categories=SRAG_FAIXA),
+            'idade_anos': idade.astype('int16'),
+            'desfecho': pd.Categorical(np.where(raw['EVOLUCAO'] == '2', 'Óbito', 'Cura'),
+                                       categories=['Cura', 'Óbito']),
+            'zona': pd.Categorical(raw['CS_ZONA'].map(SRAG_ZONA).fillna('Ignorado'),
+                                   categories=list(SRAG_ZONA.values()) + ['Ignorado']),
+            # Gestante: 1-4 = gestante (trimestre ou idade gestacional ignorada); 5 = não; 6 = não se aplica.
+            'gestante': pd.Categorical(
+                raw['CS_GESTANT'].map({'1': 'Sim', '2': 'Sim', '3': 'Sim', '4': 'Sim', '5': 'Não',
+                                       '6': 'Não se aplica'}).fillna('Ignorado'),
+                categories=['Sim', 'Não', 'Não se aplica', 'Ignorado']),
+            'infeccao_hospitalar': _srag_sni(raw['NOSOCOMIAL']),
+            'vacina_gripe': _srag_sni(raw['VACINA']),
+            'vacina_covid': _srag_sni(raw['VACINA_COV']),
+        })
+        for col, name in SRAG_SINTOMAS.items():
+            d[name] = _srag_sni(raw[col])
+        tem_fr = raw['FATOR_RISC'].eq('1').fillna(False)
+        d['fator_risco'] = pd.Categorical(np.where(tem_fr, 'Sim', 'Não'), categories=['Sim', 'Não'])
+        for col, name in SRAG_COMORB.items():
+            v = raw[col].map(SRAG_SNI).fillna('Ignorado').where(tem_fr, 'Não')
+            d[name] = pd.Categorical(v, categories=SRAG_SNI_CATS)
+        # Dias entre os primeiros sintomas e a internação; fora de 0-60 (erro de digitação) vira ausente
+        # e é imputado (mediana do treino) pelo pré-processamento dos experimentos.
+        ini = pd.to_datetime(raw['DT_SIN_PRI'], errors='coerce')
+        inter = pd.to_datetime(raw['DT_INTERNA'], errors='coerce')
+        ok = ini.between('2018-01-01', f'{year + 2}-12-31') & inter.between('2018-01-01', f'{year + 2}-12-31')
+        dias = (inter.where(ok) - ini.where(ok)).dt.days
+        d['dias_sintomas_internacao'] = dias.where(dias.between(0, 60)).astype('float32')
+        d['mes_inicio_sintomas'] = ini.dt.month.where(ini.dt.year.isin([year - 1, year, year + 1])).astype('float32')
+        d['classificacao_final'] = pd.Categorical(raw['CLASSI_FIN'].map(SRAG_CLASSI).fillna('Ignorado'),
+                                                  categories=list(SRAG_CLASSI.values()) + ['Ignorado'])
+        if d['uf'].isna().any():
+            raise ValueError(f"[SRAG] {year}: UF fora da lista: {set(raw.loc[d['uf'].isna(), 'SG_UF_NOT'])}")
+
+        path = os.path.join(out_dir, f"srag_v2_{year}.parquet")
+        d.to_parquet(path, index=False, compression="zstd")
+        excl_path = os.path.join(out_dir, f"srag_v2_{year}_exclusoes.csv")
+        aus_path = os.path.join(out_dir, f"srag_v2_{year}_ausencia.csv")
+        excl.to_csv(excl_path, index=False, encoding="utf-8-sig")
+        pd.DataFrame(aus).to_csv(aus_path, index=False, encoding="utf-8-sig")
+        print(excl.to_string(index=False))
+        print(f"[SRAG] {year}: {len(d):,} linhas x {d.shape[1]} colunas, óbito "
+              f"{100 * (d['desfecho'] == 'Óbito').mean():.2f}% -> {path} ({os.path.getsize(path) / 1e6:.1f} MB)")
+        print(f"[SRAG] relatórios: {excl_path} e {aus_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build the thesis versions of the datasets.")
-    parser.add_argument("--only", nargs="+", choices=["compas", "synthetic", "sinasc", "sih"],
+    parser.add_argument("--only", nargs="+", choices=["compas", "synthetic", "sinasc", "sih", "srag"],
                         default=["compas", "synthetic", "sinasc"])
     parser.add_argument("--sinasc-years", nargs="+", type=int, default=[2022, 2023, 2024],
                         help="Anos do SINASC (padrão: 2022 2023 2024, os consolidados).")
@@ -685,6 +856,8 @@ def main():
                         help="Ano de internação do SIH (padrão: 2024).")
     parser.add_argument("--sih-last-comp", default="2025-06",
                         help="Última competência lida, AAAA-MM (AIHs de internações do ano chegam depois dele).")
+    parser.add_argument("--srag-years", nargs="+", type=int, default=[2023, 2024, 2025],
+                        help="Anos de notificação da SRAG (padrão: 2023 2024 2025).")
     args = parser.parse_args()
     os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -696,6 +869,8 @@ def main():
         build_sinasc(years=args.sinasc_years, source=args.sinasc_source)
     if "sih" in args.only:
         build_sih(year=args.sih_year, last_comp=args.sih_last_comp)
+    if "srag" in args.only:
+        build_srag(years=args.srag_years)
 
 
 if __name__ == "__main__":

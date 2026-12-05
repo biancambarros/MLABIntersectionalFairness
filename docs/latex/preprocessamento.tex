@@ -3,7 +3,7 @@
 % Arquivo para \input{} no documento principal. Tradução: preprocessing.tex
 % Pacotes usados: booktabs, url (ou hyperref), babel[brazilian]
 % Manter sincronizado com scripts/build_thesis_datasets.py.
-% Última atualização: 20/11/2026 (SIH 2024)
+% Última atualização: 05/12/2026 (interseção raça/cor x sexo e auditoria por faixa etária)
 % =============================================================================
 
 \section{Pré-processamento}
@@ -14,6 +14,19 @@ Cada base foi pré-processada por um script único e reprodutível
 modificá-los e grava, junto com a base final, um relatório das exclusões etapa
 por etapa. As exclusões são sequenciais: cada registro é contado apenas na
 primeira etapa em que é removido.
+
+Nas bases do SUS (SIH e SRAG), o desenho dos atributos protegidos é o mesmo.
+A interseção raça/cor $\times$ sexo (10 subgrupos) define os subgrupos usados
+nas métricas de equidade e no termo de penalização da rede com restrição de
+justiça. A idade em anos entra como variável de entrada, para ajuste do risco
+clínico. A faixa etária (0--17, 18--59 e 60 anos ou mais) é usada apenas em uma
+\emph{auditoria}: nas mesmas predições de cada dobra de teste, as métricas por
+subgrupo são calculadas também para a interseção raça/cor $\times$ sexo
+$\times$ faixa etária (30 subgrupos), com as mesmas regras (grupo de
+referência com pelo menos 30 casos e taxas indefinidas tratadas como
+ausentes), sem que essa interseção influencie o treino ou a penalização. A
+auditoria permite verificar se uma diferença entre grupos de raça/cor persiste
+dentro de cada faixa etária ou se decorre da composição etária dos grupos.
 
 % -----------------------------------------------------------------------------
 \subsection{Sistema de Informações Hospitalares (SIH/SUS)}
@@ -112,7 +125,9 @@ Amarela e Indígena), o sexo (Masculino e Feminino) e a faixa etária (0--17,
 18--59 e 60 anos ou mais). A idade em anos foi obtida a partir de
 \texttt{COD\_IDADE}: idades registradas em dias foram convertidas para
 0 ano, em meses para o número de anos completos, em anos foram mantidas e o
-código 5 (centenas de anos) corresponde a $100 + \texttt{IDADE}$. No SIH, a
+código 5 (centenas de anos) corresponde a $100 + \texttt{IDADE}$. Como
+descrito no início desta seção, a interseção avaliada é raça/cor $\times$ sexo,
+e a faixa etária é usada apenas na auditoria. No SIH, a
 raça/cor é registrada pelo estabelecimento de saúde e não necessariamente
 autodeclarada pelo paciente, o que deve ser considerado na interpretação das
 métricas de equidade.
@@ -217,3 +232,167 @@ competência (\texttt{sih\_v2\_2024\_cobertura\_competencias.csv}) e um resumo p
 capítulo (\texttt{sih\_v2\_2024\_resumo.parquet}). A base pode ser regenerada com
 \texttt{python scripts/download\_datasus\_ftp.py --inicio 2024-01 --fim 2025-06}
 seguido de \texttt{python scripts/build\_thesis\_datasets.py --only sih}.
+
+% -----------------------------------------------------------------------------
+\subsection{Síndrome Respiratória Aguda Grave (SRAG, SIVEP-Gripe)}
+\label{subsec:pre-srag}
+
+\paragraph{Fonte e obtenção.}
+Foram usados os microdados nacionais de notificação de SRAG do Sistema de
+Informação da Vigilância Epidemiológica da Gripe (SIVEP-Gripe), disponibilizados
+no Portal de Dados Abertos do SUS (\url{https://dadosabertos.saude.gov.br}), em
+um arquivo Parquet por ano de notificação: 2023 e 2024 (versões de 23/03/2026)
+e 2025 (versão de 16/11/2026). Os arquivos e o dicionário de dados 2019--2025
+foram baixados em 18/11/2026 pelo script
+\texttt{scripts/download\_opendatasus.py}, que registra para cada arquivo o
+endereço de origem, a data de extração, a data de modificação no servidor, o
+tamanho e o \textit{hash} SHA-256. Os anos são processados separadamente e
+reunidos no momento da modelagem.
+
+\paragraph{Unidade de análise e população.}
+A unidade de análise é a notificação de SRAG. A população do estudo é formada
+pelos casos hospitalizados (\texttt{HOSPITAL} = 1) com evolução conhecida, isto
+é, cura ou óbito por SRAG.
+
+\paragraph{Critérios de exclusão.}
+A Tabela~\ref{tab:srag-funil} resume as exclusões, aplicadas nesta ordem:
+notificações repetidas (nenhuma foi encontrada); casos não hospitalizados ou com
+hospitalização ignorada; evolução pendente ou ignorada; óbito por outras causas
+(\texttt{EVOLUCAO} = 3), que não corresponde ao desfecho de interesse; raça/cor
+ignorada; sexo ignorado; idade inválida; e unidade da federação de notificação
+ausente.
+
+A exclusão por raça/cor ignorada não é aleatória. Os casos sem raça/cor
+morreram menos (5,3\% a 6,1\% conforme o ano, contra 7,5\% a 10,0\% na base
+final) e concentram-se em alguns estados do Nordeste: em 2025, a raça/cor
+estava ignorada em 27,6\% dos casos de Sergipe e 23,7\% dos da Bahia, contra
+menos de 1\% em Santa Catarina, no Acre e no Amapá. A proporção de raça/cor
+ignorada caiu de 11,5\% das notificações em 2023 para 6,5\% em 2025.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Exclusões aplicadas às notificações de SRAG de 2023 a 2025 (SIVEP-Gripe).}
+  \label{tab:srag-funil}
+  \begin{tabular}{lrrrr}
+    \toprule
+    Etapa & 2023 & 2024 & 2025 & \% do total \\
+    \midrule
+    Notificações & 279.453 & 267.986 & 336.435 & 100,00 \\
+    Não hospitalizado ou ignorado & $-$12.653 & $-$11.232 & $-$13.976 & 4,28 \\
+    Evolução pendente ou ignorada & $-$17.563 & $-$17.334 & $-$18.153 & 6,00 \\
+    Óbito por outras causas & $-$7.773 & $-$7.300 & $-$8.576 & 2,68 \\
+    Raça/cor ignorada & $-$32.159 & $-$25.850 & $-$21.976 & 9,05 \\
+    Sexo ignorado & $-$9 & $-$26 & $-$25 & 0,01 \\
+    Idade inválida ou UF ausente & $-$31 & 0 & $-$9 & 0,00 \\
+    \midrule
+    Hospitalizações mantidas & 209.265 & 206.244 & 273.720 & 77,98 \\
+    Óbito (\%) & 10,03 & 8,66 & 7,53 & 8,63 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Desfecho.}
+O desfecho é binário: \emph{óbito} quando a evolução é óbito por SRAG
+(\texttt{EVOLUCAO} = 2) e \emph{cura} quando é cura (\texttt{EVOLUCAO} = 1).
+A base final reúne 689.229 hospitalizações, com 59.450 óbitos (8,63\%).
+
+\paragraph{Atributos protegidos.}
+Foram usados como atributos protegidos a raça/cor (Branca, Preta, Parda,
+Amarela e Indígena), o sexo (Masculino e Feminino) e a faixa etária (0--17,
+18--59 e 60 anos ou mais, as mesmas faixas do SIH). Como no SIH, a interseção
+avaliada é raça/cor $\times$ sexo, com 10 subgrupos; a idade em anos entra como
+variável de entrada e a faixa etária é usada apenas na auditoria. A idade em
+anos foi obtida de \texttt{NU\_IDADE\_N} quando a unidade
+(\texttt{TP\_IDADE}) é anos; idades registradas em dias ou meses correspondem
+a 0 ano.
+
+Considerou-se incluir a faixa etária na interseção, porque a idade domina o
+risco de óbito e difere muito entre os grupos de raça/cor. A taxa de óbito vai
+de 1,2\% entre 0 e 17 anos a 12,7\% entre 18 e 59 anos e 22,6\% a partir dos
+60 anos. Entre os indígenas, 85,6\% das hospitalizações são de crianças e
+adolescentes, contra 59,0\% na base inteira. Por isso, a taxa bruta de óbito
+dos indígenas é a menor entre os grupos de raça/cor, mas, dentro de cada faixa
+etária, ela é comparável ou superior à dos demais grupos. Optou-se por manter
+a interseção raça/cor $\times$ sexo, por três motivos: o mesmo desenho do SIH,
+o que permite comparar as duas bases; subgrupos maiores (o menor, mulheres
+indígenas, tem 2.057 hospitalizações, contra 131 no menor subgrupo com faixa
+etária); e a penalização de justiça não é forçada a igualar taxas de erro entre
+faixas etárias com riscos clínicos muito diferentes. A contrapartida é que as
+métricas por raça/cor podem refletir, em parte, a composição etária: com a idade
+como variável de entrada, os óbitos de crianças, raros, tendem a receber risco
+previsto baixo, o que pode reduzir a sensibilidade para o óbito entre indígenas
+por efeito da idade, e não da raça/cor. A auditoria por faixa etária é usada
+para separar esses dois efeitos.
+
+\paragraph{Demais variáveis.}
+As variáveis de entrada são as informações disponíveis na notificação e na
+admissão: idade em anos, unidade da federação de notificação, zona de
+residência, gestação, infecção adquirida no hospital, vacinação contra gripe e
+contra covid-19, doze sinais e sintomas (febre, tosse, dor de garganta,
+dispneia, desconforto respiratório, saturação de O$_2$ abaixo de 95\%,
+diarreia, vômito, dor abdominal, fadiga, perda de olfato e perda de paladar),
+presença de fator de risco e doze comorbidades (puerpério, cardiopatia, doença
+hematológica, síndrome de Down, doença hepática, asma, diabetes, doença
+neurológica, pneumopatia, imunodepressão, doença renal e obesidade), dias entre
+o início dos sintomas e a internação e mês de início dos sintomas. As variáveis
+categóricas mantêm a categoria \emph{Ignorado} para os códigos 9 e campos
+vazios. Intervalos entre sintomas e internação fora de 0 a 60 dias (2,3\% dos
+casos, incluindo datas ausentes) são tratados como ausentes e imputados pela
+mediana do conjunto de treino.
+
+Foram excluídas, para evitar vazamento de informação sobre o desfecho, as
+variáveis registradas depois da admissão: internação em UTI, suporte
+ventilatório, uso de antiviral (cuja data pode ser posterior à internação),
+resultados laboratoriais e de imagem e a classificação final do caso
+(influenza, covid-19, outro vírus, outro agente ou não especificada), que
+depende dos exames. A classificação final é mantida no arquivo apenas para
+análise descritiva. O tabagismo, vazio em todos os registros, e a
+escolaridade, vazia ou ignorada em cerca de 55\% dos casos, também não foram
+usados.
+
+\paragraph{Fatores de risco e ausência diferencial.}
+As comorbidades só são preenchidas quando o campo de fator de risco
+(\texttt{FATOR\_RISC}) é 1 (sim). Quando esse campo está vazio, todas as
+comorbidades também estão, e o código 2 (não) nunca aparece nele. O campo
+vazio foi, portanto, interpretado como ausência de fator de risco e cada
+comorbidade foi codificada como \emph{Não} nesses casos. Quando o fator de
+risco está marcado, as comorbidades vazias ou com código 9 ficam como
+\emph{Ignorado}. Essa leitura é coerente com o desfecho: o óbito foi de 15,2\%
+entre os casos com fator de risco e de 3,5\% entre os demais.
+
+O registro de fator de risco, porém, varia por raça/cor: o campo está vazio em
+78,8\% das hospitalizações de indígenas, contra 46,8\% a 61,2\% nos demais
+grupos. A diferença não se explica só pela composição etária: entre adultos e
+idosos, o fator de risco está marcado em 54,4\% dos indígenas e em 69,6\% a
+74,9\% dos demais grupos. Parte dessa diferença pode refletir sub-registro de
+comorbidades entre indígenas, o que faria os modelos subestimarem o risco
+desse grupo. Para cada ano é gravado um relatório da ausência de cada variável
+bruta por raça/cor (\texttt{srag\_v2\_\{ano\}\_ausencia.csv}).
+
+\paragraph{Base para modelagem.}
+Os três anos são reunidos em uma única base, sem amostragem. A amostragem
+foi descartada para preservar os subgrupos da auditoria: com as 689.229
+hospitalizações, o menor deles (homens indígenas de 18 a 59 anos, com 131
+hospitalizações e 25 óbitos) ainda tem cerca de 45 casos em cada dobra externa
+de teste, acima do mínimo de 30 exigido para o grupo de referência das métricas
+de equidade. Uma amostra de 200.000 hospitalizações, como a usada no SIH,
+reduziria esse subgrupo a cerca de 13 casos por dobra. Na interseção principal,
+o menor subgrupo (mulheres indígenas) tem 2.057 hospitalizações e 133 óbitos.
+Os subgrupos não passam por corte de tamanho mínimo. Raça/cor, sexo e faixa
+etária não entram como variáveis de entrada: raça/cor e sexo definem os
+subgrupos avaliados e, na rede com penalização de justiça, alimentam o termo de
+penalização; a faixa etária define os subgrupos da auditoria. A idade em anos
+entra como variável de ajuste do risco clínico, pois o critério de equidade
+usado (\textit{equalized odds}) compara as taxas de erro condicionadas ao
+desfecho observado. O ano de notificação é gravado, mas não é usado como
+variável de entrada.
+
+\paragraph{Arquivos gerados.}
+Para cada ano é gravado um arquivo Parquet
+(\texttt{data/processed/thesis/srag\_v2/srag\_v2\_\{ano\}.parquet}), com as
+variáveis categóricas codificadas como categorias; os três anos ocupam cerca
+de 5,5~MB. Acompanham cada ano o relatório de exclusões
+(\texttt{srag\_v2\_\{ano\}\_exclusoes.csv}) e o relatório de ausência por
+raça/cor. A base pode ser regenerada com
+\texttt{python scripts/download\_opendatasus.py --only srag} seguido de
+\texttt{python scripts/build\_thesis\_datasets.py --only srag}.

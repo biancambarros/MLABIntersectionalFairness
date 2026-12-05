@@ -163,6 +163,14 @@ def main():
     out.to_parquet(odir / "all_results.parquet", index=False)
     sub_out.drop(columns=["tpr_def", "fpr_def"]).to_parquet(odir / "all_subgroup_results.parquet", index=False)
 
+    # Auditoria (ex.: raça/cor x sexo x faixa etária): já gravada com as regras da tese; aqui só
+    # ganha as contagens tp/fp/fn/tn, para análises estratificadas posteriores.
+    audit_path = rdir / "all_audit_subgroup_results.parquet"
+    if audit_path.exists():
+        audit = reconstruct_counts(pd.read_parquet(audit_path))
+        audit.to_parquet(odir / "all_audit_subgroup_results.parquet", index=False)
+        print(f"[OK] auditoria: {len(audit)} linhas ({', '.join(audit['attrs'].unique())})")
+
     excl = (sub_out.loc[~sub_out["elegivel"], ["dataset", "subgroup", "n_capitulo"]]
             .drop_duplicates().sort_values(["dataset", "subgroup"]))
     bad = int(((sub_out["n_neg"] < 0) | (sub_out["n_pos"] < 0) | (sub_out["tp"] + sub_out["fp"] + sub_out["fn"] + sub_out["tn"] != sub_out["n"])).sum())

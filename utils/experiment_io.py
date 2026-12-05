@@ -11,6 +11,8 @@ Um "shard" é o resultado bruto de UMA unidade de trabalho:
 Cada unidade grava dois arquivos em --shard-dir:
     <stem>.subgroups.parquet   métricas por subgrupo naquele fold
     <stem>.metrics.parquet     1 linha com as métricas globais do fold
+    <stem>.audit.parquet       (só bases com interseções de auditoria) métricas por subgrupo
+                               de outras interseções, nas mesmas predições
 O arquivo .metrics é gravado por último e de forma atômica: sua existência
 marca a unidade como concluída, o que torna a execução retomável.
 """
@@ -123,12 +125,14 @@ def shard_done(shard_dir, stem):
     return os.path.exists(shard_paths(shard_dir, stem)[0])
 
 
-def write_shard(shard_dir, stem, metrics_row, subgroup_df):
-    """Grava os subgrupos primeiro e as métricas por último (marcador de conclusão)."""
+def write_shard(shard_dir, stem, metrics_row, subgroup_df, audit_df=None):
+    """Grava subgrupos e auditoria primeiro e as métricas por último (marcador de conclusão)."""
     os.makedirs(shard_dir, exist_ok=True)
     metrics_path, sub_path = shard_paths(shard_dir, stem)
     if subgroup_df is not None and not subgroup_df.empty:
         subgroup_df.to_parquet(sub_path, index=False, compression="zstd")
+    if audit_df is not None and not audit_df.empty:
+        audit_df.to_parquet(os.path.join(shard_dir, f"{stem}.audit.parquet"), index=False, compression="zstd")
     tmp_path = metrics_path + ".tmp"
     pd.DataFrame([metrics_row]).to_parquet(tmp_path, index=False, compression="zstd")
     os.replace(tmp_path, metrics_path)
@@ -147,6 +151,8 @@ def collect_shards(shard_dir, out_dir, expected_folds=None, verbose=True):
         <prefix>_results.parquet, <prefix>_subgroup_results.parquet,
         <prefix>_lambda_sweep.parquet, all_results.parquet, all_subgroup_results.parquet
     Diferença: há uma coluna extra `seed` (uma linha agregada por seed).
+    Se houver shards de auditoria (*.audit.parquet), grava também all_audit_subgroup_results.parquet
+    (uma linha por subgrupo da interseção de auditoria, fold, configuração e seed).
 
     Retorna um dicionário com contagens e a lista de configurações incompletas.
     """
@@ -245,4 +251,14 @@ def collect_shards(shard_dir, out_dir, expected_folds=None, verbose=True):
         consolidated_sub.to_parquet(
             os.path.join(out_dir, "all_subgroup_results.parquet"), index=False, compression="zstd")
         summary["subgroup_rows"] = len(consolidated_sub)
+    # Auditoria: só entram as unidades concluídas (com .metrics).
+    done = {os.path.basename(f)[:-len(".metrics.parquet")] for f in metric_files}
+    audit_files = [f for f in sorted(glob.glob(os.path.join(shard_dir, "*.audit.parquet")))
+                   if os.path.basename(f)[:-len(".audit.parquet")] in done]
+    summary["audit_rows"] = 0
+    if audit_files:
+        audit = _read_many(audit_files)
+        audit.to_parquet(os.path.join(out_dir, "all_audit_subgroup_results.parquet"),
+                         index=False, compression="zstd")
+        summary["audit_rows"] = len(audit)
     return summary
